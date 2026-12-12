@@ -1,6 +1,6 @@
 # For Divija
 
-**Live:** https://akshatkumbhat.github.io/flower-flow/
+**Live:** https://akshatkumbhat.github.io/birthday-flower/
 
 A birthday bouquet in deep reds, drawn with about 350,000 dots in 3D. It has red roses, ball dahlias, burgundy chrysanthemums, hypericum berries, dark calla lilies and pink amaranthus plumes, with eucalyptus and glossy leaves, all packed into a round dome. When the page opens it blooms from the centre outward, and then "Happy Birthday Divija" flies together out of scattered gold dots.
 
