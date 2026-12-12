@@ -1,41 +1,34 @@
-# Flower Flow
+# For Divija
 
 **Live:** https://akshatkumbhat.github.io/flower-flow/
 
-Thousands of particles drift through a noise field and paint with the colours of a hidden picture, so a flower slowly draws itself and keeps shimmering.
-
-## How it works
-
-1. **The source picture** is drawn off-screen. By default the code draws three pink lilies itself (petals, spots, stamens, stems). You can also upload your own photo.
-2. **Edges are found once** with a Sobel filter, which measures how sharply brightness changes at each pixel.
-3. **Each particle** reads the picture's colour where it stands and moves a short step in the direction given by 3D value noise (x, y, time). It draws a line for that step.
-4. **On edges** the colour is blended toward pale lavender and fine hairs are added. That gives the fuzzy, glowing outline.
-5. **Every frame** a nearly transparent black layer is painted over everything, so old strokes fade instead of disappearing all at once.
-
-Particles that land on the dark background, leave the screen or reach the end of their life respawn somewhere on the flower.
+A birthday bouquet of narcissus and holly (the two December birth flowers) drawn with about 150,000 glowing dots in 3D. When the page opens, the stems grow, the buds open petal by petal, and "Happy Birthday Divija" flies together out of scattered gold dots.
 
 ## Controls
 
-| Control | What it does |
+| Input | Effect |
 |---|---|
-| Particles | How many strokes are drawn per frame |
-| Stroke length | How far each particle moves per frame |
-| Trail fade | How quickly old strokes disappear (0 = they never fade) |
-| Edge glow | How strongly outlines turn lavender and grow hairs |
-| Upload photo | Redraw any image (works best on a dark background) |
-| Lily | Back to the code-drawn lilies |
+| Tap or click | Watch it bloom again |
+| Move the mouse or a finger | Gently turns the bouquet |
+
+## How it works
+
+- **Every surface is a cloud of dots.** Each narcissus petal, golden cup, holly leaf, berry and stem is a 3D shape described by a formula, and thousands of points are scattered across it. Each dot's colour already includes its lighting, so the shading and the glossy holly come from the colours alone.
+- **Every dot has two positions:** where it sits in the closed bud and where it sits in the open flower. The GPU slides it between the two, with a start time for each petal, leaf and letter.
+- **The fuzzy edges are short lines** that grow out of petal edges and holly spines as they open.
+- **The faint streaks** are lines joining points at the same height behind the flowers.
+- **The message** is drawn once onto a hidden canvas in the Dancing Script font. Dots are scattered over its letters and fly in from a wide cloud.
+- **The motion** is all done in the vertex shader. The bouquet sways from where the stems are gathered (more at the top), with a slow breathing movement and a fine shimmer.
+
+Plain HTML, CSS, JavaScript and WebGL. The only thing loaded from outside is the font, from Google Fonts.
 
 ## Run locally
 
-It's plain HTML, CSS and JavaScript with nothing to install:
-
 ```sh
 python3 -m http.server 8000
-# then open http://localhost:8000
+# open http://localhost:8000  (add ?at=9 to jump straight to full bloom)
 ```
 
-## Files
+## Credit
 
-- `index.html`: the page and controls
-- `style.css`: layout
-- `flower.js`: lily drawing, edge detection, noise and the particle loop
+The visual style (flowers made of dots, with hairy edges and horizontal streaks) was inspired by [Kenzamn/lily](https://github.com/Kenzamn/lily). All of the code here was written separately.
