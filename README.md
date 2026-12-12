@@ -34,4 +34,4 @@ python3 -m http.server 8000
 
 ## Credit
 
-The visual style (flowers made of dots, with hairy edges and horizontal streaks) was inspired by [Kenzamn/lily](https://github.com/Kenzamn/lily). All of the code here was written separately.
+The idea of building flowers out of thousands of dots in WebGL was inspired by [Kenzamn/lily](https://github.com/Kenzamn/lily). All of the code here was written separately.
