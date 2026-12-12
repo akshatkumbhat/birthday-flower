@@ -1,9 +1,10 @@
 'use strict';
-// For Divija: narcissus and holly (the December birth flowers) built from
-// ~150,000 coloured dots in 3D, with fine hairs along every edge.
-// The bouquet grows and blooms when the page opens; a tap replays it.
+// For Divija: a dense, round bouquet of red roses, dahlias, burgundy
+// chrysanthemums, berries, pink amaranthus plumes and greenery, built from
+// about 400,000 coloured dots in 3D. It blooms from the centre outward when
+// the page opens; a tap replays it.
 
-const TAU = Math.PI * 2;
+const TAU = Math.PI * 2, DEG = Math.PI / 180, GOLDEN = 2.399963;
 const canvas = document.getElementById('scene');
 const hint = document.getElementById('hint');
 const gl = canvas.getContext('webgl', { antialias: true });
@@ -38,209 +39,355 @@ function combo(...terms) {
   return r;
 }
 
-// ---------- lighting (baked into each dot's colour) ----------
-
-const LIGHT = unit([-0.45, 0.6, 0.66]);
-const HALF = unit(add(LIGHT, [0, 0, 1]));
-
-function lit(col, normal, gloss = 0) {
-  let n = normal, d = dot(n, LIGHT);
-  if (d < 0) { n = mul(n, -1); d = -d; }
-  const k = (0.32 + 0.78 * d) * range(0.85, 1.12);
-  const shine = gloss * Math.pow(Math.max(0, dot(n, HALF)), 28);
-  return col.map(c => Math.min(1, c * k + shine));
-}
-
-// ---------- vertex store ----------
-// Each vertex: open xyz, bud xyz, colour rgb, hair vector xyz,
-// timing (appear, open start, open duration, seed), hair-tip flag.
-
-const FLOATS = 17;
-const layers = { dots: [], hairs: [], threads: [] };
-const anchors = []; // sample of surface points, for the streak threads
-const NONE = [0, 0, 0];
-
-function emit(layer, open, shut, col, timing, hair = NONE, tip = 0) {
-  layer.push(open[0], open[1], open[2], shut[0], shut[1], shut[2], col[0], col[1], col[2],
-    hair[0], hair[1], hair[2], timing[0], timing[1], timing[2], random(), tip);
-}
-
-// a hair is one line; its tip is pushed out along `vec` as the flower opens
-function emitHair(base, baseShut, vec, colRoot, colTip, timing) {
-  emit(layers.hairs, base, baseShut, colRoot, timing, vec, 0);
-  emit(layers.hairs, base, baseShut, colTip, timing, vec, 1);
-}
-
-// ---------- narcissus ----------
-
 function frameAround(c, axis) {
   const z = unit(axis);
   const x = unit(cross(Math.abs(z[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0], z));
   return { c, x, y: cross(z, x), z };
 }
 
-// tilt: angle of the tepal from the flower's axis; curl: extra bend toward the tip
-const OPEN = { tilt: 1.3, curl: 0.35, len: 1, wid: 1, cup: 0.16 };
-const BUD = { tilt: 0.2, curl: 0.1, len: 0.5, wid: 0.5, cup: 0.6 };
+// normal of a surface at(u, v) by finite differences
+function surfaceNormal(at, u, v, p) {
+  const du = u < 0.98 ? 0.01 : -0.01, dv = v < 0.98 ? 0.01 : -0.01;
+  return unit(cross(sub(at(u + du, v), p), sub(at(u, v + dv), p)));
+}
 
-const tepalWidth = u => Math.pow(Math.sin(Math.PI * Math.pow(u, 0.8)), 0.85);
+// ---------- the dome everything sits on ----------
 
-function tepalPoint(f, phi, L, W, shape, u, v, wave) {
-  const radial = combo([f.x, Math.cos(phi)], [f.y, Math.sin(phi)]);
-  const across = combo([f.x, -Math.sin(phi)], [f.y, Math.cos(phi)]);
-  // walk along the curved midrib
-  let r = 0.05 * L, h = 0;
-  const steps = 6, step = (L * shape.len * u) / steps;
+const DOME_C = [0, 0.12, -0.45];
+const DOME_R = 0.98;
+const DOME = frameAround(DOME_C, [0, 0.08, 1]);
+const domeDir = (polar, az) =>
+  combo([DOME.z, Math.cos(polar)], [DOME.x, Math.cos(az) * Math.sin(polar)], [DOME.y, Math.sin(az) * Math.sin(polar)]);
+const onDome = (dir, r) => add(DOME_C, mul(dir, r));
+
+// ---------- lighting (baked into each dot's colour) ----------
+
+const KEY = unit([-0.5, 0.65, 0.6]);
+const HALF = unit(add(KEY, [0, 0, 1]));
+
+// deeper inside the bouquet = darker, like the shadows between real flowers
+function occlusion(p) {
+  const d = Math.hypot(p[0] - DOME_C[0], p[1] - DOME_C[1], p[2] - DOME_C[2]);
+  return 0.26 + 0.74 * smooth(DOME_R - 0.3, DOME_R + 0.12, d);
+}
+
+function lit(col, normal, p, gloss = 0) {
+  const n = normal[2] < 0 ? mul(normal, -1) : normal; // use the side facing the viewer
+  const diffuse = Math.max(0, (dot(n, KEY) + 0.35) / 1.35);
+  const ao = occlusion(p);
+  const k = (0.18 + 0.95 * diffuse) * ao * range(0.9, 1.08);
+  const shine = gloss * Math.pow(Math.max(0, dot(n, HALF)), 30) * ao;
+  return col.map(c => Math.min(1, c * k + shine));
+}
+
+// ---------- vertex store ----------
+// Each vertex: open xyz, bud xyz, colour rgb, hair vector xyz,
+// timing (appear, open start, open duration, seed), hair-tip flag, sway amount.
+
+const FLOATS = 18;
+const NONE = [0, 0, 0];
+const makeLayer = () => ({ data: new Float32Array(FLOATS * 65536), size: 0 });
+const layers = { dots: makeLayer(), hairs: makeLayer() };
+
+function emit(layer, open, shut, col, timing, flex = 0, hair = NONE, tip = 0) {
+  if (layer.size + FLOATS > layer.data.length) {
+    const bigger = new Float32Array(layer.data.length * 2);
+    bigger.set(layer.data);
+    layer.data = bigger;
+  }
+  const d = layer.data;
+  let i = layer.size;
+  d[i++] = open[0]; d[i++] = open[1]; d[i++] = open[2];
+  d[i++] = shut[0]; d[i++] = shut[1]; d[i++] = shut[2];
+  d[i++] = col[0]; d[i++] = col[1]; d[i++] = col[2];
+  d[i++] = hair[0]; d[i++] = hair[1]; d[i++] = hair[2];
+  d[i++] = timing[0]; d[i++] = timing[1]; d[i++] = timing[2]; d[i++] = random();
+  d[i++] = tip; d[i++] = flex;
+  layer.size = i;
+}
+const dotAt = (open, shut, col, timing, flex) => emit(layers.dots, open, shut, col, timing, flex);
+
+// ---------- roses ----------
+
+function rosePoint(f, P, u, v, o) {
+  const tilt = P.tilt * (0.2 + 0.8 * o);
+  const roll = P.roll * (0.15 + 0.85 * o);
+  const len = P.len * (0.62 + 0.38 * o);
+  let r = P.base * (0.5 + 0.5 * o), h = 0;
+  const steps = 6, step = (len * u) / steps;
   for (let k = 0; k < steps; k++) {
-    const s = ((k + 0.5) / steps) * u, a = shape.tilt + shape.curl * s * s;
+    const s = ((k + 0.5) / steps) * u, a = Math.min(1.9, tilt + roll * smooth(0.5, 1, s)); // never folds back past ~110°
     r += Math.sin(a) * step;
     h += Math.cos(a) * step;
   }
-  const a = shape.tilt + shape.curl * u * u;
-  const front = combo([radial, -Math.cos(a)], [f.z, Math.sin(a)]);
-  const w = W * shape.wid * tepalWidth(u);
-  const lift = shape.cup * w * v * v + 0.025 * L * Math.sin(u * 7 + wave + v * 1.7) * v;
-  return combo([f.c, 1], [radial, r], [f.z, h], [across, v * w], [front, lift]);
+  // a petal has a real width, so near the centre it wraps further around
+  const w = P.wid * (0.55 + 0.45 * o) * (0.45 + 0.55 * smooth(0, 0.5, u));
+  const ang = P.phi + v * Math.min(1.4, w / (2 * Math.max(r, 0.004)));
+  const rr = r + 0.025 * len * Math.sin(v * 3 + P.wave) * smooth(0.6, 1, u) + 0.04 * len * v * v * u;
+  const cx = Math.cos(ang) * rr, cy = Math.sin(ang) * rr;
+  // plain arithmetic: this runs over a million times while building
+  return [
+    f.c[0] + f.z[0] * h + f.x[0] * cx + f.y[0] * cy,
+    f.c[1] + f.z[1] * h + f.x[1] * cx + f.y[1] * cy,
+    f.c[2] + f.z[2] * h + f.x[2] * cx + f.y[2] * cy,
+  ];
 }
 
-function tepal(f, phi, L, W, timing, count, hairs) {
-  const wave = range(0, TAU);
-  const at = (u, v, shape) => tepalPoint(f, phi, L, W, shape, u, v, wave);
-  const base = [0.8, 0.86, 0.5], ivory = [0.98, 0.96, 0.9], edge = [1, 0.99, 0.97];
-
-  for (let i = 0; i < count; i++) {
-    let u;
-    do { u = random(); } while (random() > tepalWidth(u));
-    const v = range(-1, 1);
-    const p = at(u, v, OPEN);
-    const du = u < 0.98 ? 0.01 : -0.01, dv = v < 0.98 ? 0.01 : -0.01;
-    const normal = unit(cross(sub(at(u + du, v, OPEN), p), sub(at(u, v + dv, OPEN), p)));
-    let col = blend(base, ivory, smooth(0, 0.22, u));
-    col = blend(col, edge, smooth(0.7, 1, Math.abs(v)) * 0.7);
-    if (Math.abs(Math.sin(v * 10 + u * 3)) < 0.07) col = mul(col, 0.9); // faint veins
-    emit(layers.dots, p, at(u, v, BUD), lit(col, normal), timing);
-    if (i % 12 === 0) anchors.push(p);
-  }
-
-  for (let i = 0; i < hairs; i++) {
-    const u = range(0.08, 1), side = random() < 0.5 ? -1 : 1;
-    const p = at(u, side, OPEN);
-    const out = unit(add(sub(at(u, side * 1.25, OPEN), p), mul(sub(at(Math.min(1, u + 0.05), side, OPEN), p), 0.3)));
-    const dir = unit(add(out, jitter(0.5)));
-    const len = L * range(0.025, 0.08) * (random() < 0.07 ? 2 : 1);
-    emitHair(p, at(u, side, BUD), mul(dir, len), [0.9, 0.88, 1], [1, 1, 1], timing);
-  }
-}
-
-function corona(f, L, small, timing) {
-  const count = small ? 450 : 3000;
-  const rb = 0.07 * L, rt = (small ? 0.15 : 0.21) * L, depth = (small ? 0.07 : 0.2) * L;
-  const ruffle = range(0, TAU);
-  const inner = small ? [1, 0.93, 0.55] : [1, 0.78, 0.14];
-  const rim = small ? [1, 0.82, 0.3] : [1, 0.4, 0.06];
-
-  for (let i = 0; i < count; i++) {
-    const s = random(), psi = range(0, TAU);
-    const out = combo([f.x, Math.cos(psi)], [f.y, Math.sin(psi)]);
-    const edge = smooth(0.78, 1, s);
-    const rho = rb + (rt - rb) * Math.pow(s, 0.7) + 0.022 * L * edge * Math.sin(psi * 11 + ruffle);
-    const open = combo([f.c, 1], [f.z, s * depth], [out, rho]);
-    const shut = combo([f.c, 1], [f.z, s * depth * 0.35], [out, rho * 0.3]);
-    emit(layers.dots, open, shut, lit(blend(inner, rim, edge), unit(combo([out, 1], [f.z, 0.35]))), timing);
-  }
-  // stamens peeking out of the cup
-  for (let i = 0; i < (small ? 40 : 160); i++) {
-    const psi = range(0, TAU), rr = rb * 0.7 * Math.sqrt(random());
-    const p = combo([f.c, 1], [f.z, depth * range(0.3, 0.75)], [f.x, Math.cos(psi) * rr], [f.y, Math.sin(psi) * rr]);
-    emit(layers.dots, p, combo([f.c, 1], [f.z, depth * 0.2]), lit([1, 0.88, 0.35], f.z), timing);
-  }
-}
-
-function narcissus(c, axis, L, small, appearAt) {
+function rose(c, axis, R, when, dotsTotal) {
   const f = frameAround(c, axis);
-  const spin = range(0, TAU);
-  for (let i = 0; i < 6; i++) {
-    const inner = i % 2 === 1;
-    // inner tepals sit just in front of the outer ones
-    const fi = inner ? { ...f, c: add(c, mul(f.z, 0.012 * L)) } : f;
-    const phi = spin + (i * TAU) / 6 + range(-0.08, 0.08);
-    const len = L * (inner ? 0.9 : 1) * range(0.95, 1.05);
-    const timing = [appearAt, appearAt + 0.5 + i * 0.06, 1.9];
-    tepal(fi, phi, len, len * (inner ? 0.34 : 0.4), timing, small ? 1000 : 3300, small ? 90 : 300);
+  const N = 26, spin = range(0, TAU);
+  const petals = [];
+  let weight = 0;
+  for (let k = 0; k < N; k++) {
+    const t = k / (N - 1);
+    const P = {
+      t,
+      phi: spin + k * GOLDEN,
+      base: R * (0.015 + 0.12 * t),
+      len: R * (0.38 + 0.6 * t) * range(0.92, 1.08),
+      wid: R * (0.3 + 0.75 * t),
+      tilt: 0.22 + 0.75 * Math.pow(t, 1.4), // inner petals stand up, outer ones open out
+      roll: 0.35 + 0.8 * Math.pow(t, 1.2), // how far the top edge rolls back
+      wave: range(0, TAU),
+    };
+    P.share = Math.pow(P.len * P.wid, 0.7); // inner petals get a fair share of dots
+    weight += P.share;
+    petals.push(P);
   }
-  corona(f, L, small, [appearAt, appearAt + 0.8, 1.8]);
+  const dark = [0.28, 0, 0.03], red = [0.66, 0.03, 0.08], light = [0.86, 0.1, 0.13];
+  for (const P of petals) {
+    const timing = [when, when + 0.25 + (1 - P.t) * 0.6, 1.6];
+    const at = (u, v) => rosePoint(f, P, u, v, 1);
+    const count = Math.round((dotsTotal * P.share) / weight);
+    for (let i = 0; i < count; i++) {
+      const v = range(-1, 1), u = random() * (1 - 0.2 * v * v); // rounded petal top
+      const p = at(u, v);
+      let col = blend(dark, red, smooth(0, 0.25, u));
+      // rolled top edges and side edges catch the light, which shows the spiral
+      col = blend(col, light, Math.min(1, smooth(0.78, 1, u) * 0.5 + smooth(0.85, 1, Math.abs(v)) * 0.25 + 0.08 * P.t));
+      col = mul(col, 0.85 + 0.15 * P.t);
+      dotAt(p, rosePoint(f, P, u, v, 0), lit(col, surfaceNormal(at, u, v, p), p, 0.12), timing, 0.12);
+    }
+  }
+  // the tightly wrapped heart, with a spiral of petal edges
+  const heartR = 0.2 * R, heartH = 0.34 * R;
+  for (let i = 0; i < dotsTotal * 0.12; i++) {
+    const rho = heartR * Math.sqrt(random()), th = range(0, TAU), k = rho / heartR;
+    const groove = ((th + spin) / TAU + rho / (0.06 * R)) % 1;
+    const h = heartH * (0.85 + 0.35 * k);
+    const p = combo([f.c, 1], [f.z, h], [f.x, Math.cos(th) * rho], [f.y, Math.sin(th) * rho]);
+    const shut = combo([f.c, 1], [f.z, h * 0.6], [f.x, Math.cos(th) * rho * 0.5], [f.y, Math.sin(th) * rho * 0.5]);
+    const col = groove < 0.2 ? mul(dark, 1.3) : blend(red, light, 0.25 * random());
+    const n = unit(combo([f.z, 1], [f.x, Math.cos(th) * 0.4 * k], [f.y, Math.sin(th) * 0.4 * k]));
+    dotAt(p, shut, lit(col, n, p, 0.1), [when, when + 0.25, 1.6], 0.12);
+  }
 }
 
-// ---------- stems, holly, berries ----------
+// ---------- ball dahlias: cupped, tube-like petals in a spiral ----------
 
-function stem(a, ctrl, b, radius, count, appearAt, growFor) {
+function dahlia(c, axis, R, when) {
+  const f = frameAround(c, axis);
+  const n = 130, spin = range(0, TAU);
+  for (let i = 0; i < n; i++) {
+    const s = (i + 0.5) / n;
+    const cosA = 1 - s * 1.35, sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+    const b = spin + i * GOLDEN;
+    const out = combo([f.z, cosA], [f.x, Math.cos(b) * sinA], [f.y, Math.sin(b) * sinA]);
+    const t1 = unit(cross(out, Math.abs(out[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0])), t2 = cross(out, t1);
+    const size = 0.75 + 0.25 * smooth(0, 0.4, s); // centre florets are smaller
+    const len = 0.42 * R * size, rad = 0.12 * R * size;
+    const base = add(c, mul(out, 0.52 * R));
+    const timing = [when, when + 0.2 + (1 - s) * 0.5, 1.5];
+    for (let k = 0; k < 48; k++) {
+      const u = Math.sqrt(random()), psi = range(0, TAU);
+      const ring = combo([t1, Math.cos(psi)], [t2, Math.sin(psi)]);
+      const p = combo([base, 1], [out, u * len], [ring, rad * (0.45 + 0.55 * u)]);
+      let col = blend([0.35, 0.01, 0.04], [0.74, 0.05, 0.09], smooth(0.2, 1, u));
+      col = blend(col, [0.88, 0.14, 0.16], smooth(0.8, 1, u) * 0.35);
+      col = mul(col, 0.7 + 0.3 * smooth(0, 0.3, s));
+      dotAt(p, add(c, mul(sub(p, c), 0.3)), lit(col, unit(combo([ring, 1], [out, 0.6])), p, 0.1), timing, 0.1);
+    }
+  }
+}
+
+// ---------- burgundy chrysanthemums: many narrow, incurved petals ----------
+
+function mum(c, axis, R, when) {
+  const f = frameAround(c, axis);
+  const n = 170, spin = range(0, TAU);
+  for (let i = 0; i < n; i++) {
+    const s = (i + 0.5) / n;
+    const lean = Math.acos(1 - s * 1.15);
+    const b = spin + i * GOLDEN;
+    const radial = combo([f.x, Math.cos(b)], [f.y, Math.sin(b)]);
+    const across = combo([f.x, -Math.sin(b)], [f.y, Math.cos(b)]);
+    const len = R * (0.35 + 0.65 * Math.sqrt(s)), wid = R * 0.085 * (0.7 + 0.3 * s);
+    const curl = 0.5 * (1 - 0.6 * s); // tips curve back toward the centre
+    const at = (u, v, o = 1) => {
+      const a0 = lean * (0.2 + 0.8 * o), cu = curl * o;
+      let r = 0.04 * R, h = 0;
+      const steps = 5, step = (len * (0.6 + 0.4 * o) * u) / steps;
+      for (let k = 0; k < steps; k++) {
+        const q = ((k + 0.5) / steps) * u, a = a0 - cu * q * q;
+        r += Math.sin(a) * step;
+        h += Math.cos(a) * step;
+      }
+      const a = a0 - cu * u * u;
+      const w = wid * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.6)), 0.6);
+      const lift = 0.35 * w * v * v, kr = r - Math.cos(a) * lift, kz = h + Math.sin(a) * lift, ka = v * w;
+      return [
+        f.c[0] + radial[0] * kr + f.z[0] * kz + across[0] * ka,
+        f.c[1] + radial[1] * kr + f.z[1] * kz + across[1] * ka,
+        f.c[2] + radial[2] * kr + f.z[2] * kz + across[2] * ka,
+      ];
+    };
+    const timing = [when, when + 0.2 + (1 - s) * 0.5, 1.5];
+    for (let k = 0; k < 34; k++) {
+      const u = random(), v = range(-1, 1);
+      const p = at(u, v);
+      let col = blend([0.2, 0.01, 0.07], [0.45, 0.03, 0.15], smooth(0, 0.5, u));
+      col = blend(col, [0.6, 0.1, 0.25], smooth(0.75, 1, u) * 0.5);
+      col = mul(col, 0.65 + 0.35 * smooth(0, 0.35, s));
+      dotAt(p, at(u, v, 0), lit(col, surfaceNormal(at, u, v, p), p, 0.08), timing, 0.12);
+    }
+  }
+}
+
+// ---------- hypericum berries ----------
+
+function berries(c, axis, when) {
+  const f = frameAround(c, axis);
+  const count = 9 + ((random() * 6) | 0);
+  for (let j = 0; j < count; j++) {
+    const a = range(0, TAU), rr = 0.13 * Math.sqrt(random());
+    const bc = combo([c, 1], [f.x, Math.cos(a) * rr], [f.y, Math.sin(a) * rr], [f.z, range(-0.02, 0.05)]);
+    const bf = frameAround(bc, unit(combo([f.z, 1], [f.x, range(-0.5, 0.5)], [f.y, range(-0.5, 0.5)])));
+    const rx = range(0.036, 0.046), rz = rx * 1.3;
+    const skin = j % 3 === 0 ? [0.86, 0.24, 0.1] : [0.78, 0.06, 0.07];
+    const timing = [when, when + 0.4 + j * 0.03, 0.7];
+    for (let k = 0; k < 180; k++) {
+      const z = range(-1, 1), t = range(0, TAU), s = Math.sqrt(1 - z * z);
+      const lx = s * Math.cos(t), ly = s * Math.sin(t);
+      const p = combo([bc, 1], [bf.x, lx * rx], [bf.y, ly * rx], [bf.z, z * rz]);
+      const n = unit(combo([bf.x, lx / rx], [bf.y, ly / rx], [bf.z, z / rz]));
+      const col = z > 0.92 ? [0.18, 0.06, 0.03] : skin; // dry tip of the berry
+      dotAt(p, c, lit(col, n, p, 0.8), timing, 0.15);
+    }
+  }
+}
+
+// ---------- pink amaranthus / astilbe plumes ----------
+
+function plume(base, dir, len, droop, when, count, branches) {
+  const D = unit(dir);
+  const p1 = add(base, mul(D, len * 0.5));
+  const p2 = add(add(base, mul(D, len)), [0, -droop, 0]);
+  const at = t => combo([base, (1 - t) * (1 - t)], [p1, 2 * t * (1 - t)], [p2, t * t]);
+  const along = t => unit(combo([sub(p1, base), 2 * (1 - t)], [sub(p2, p1), 2 * t]));
+  const rad = 0.065 * Math.min(1, len / 0.35);
+  const timing = t => [when, when + 0.3 + t * 0.6, 1.2];
+
   for (let i = 0; i < count; i++) {
-    const t = random(), m = 1 - t;
-    const p = combo([a, m * m], [ctrl, 2 * m * t], [b, t * t]);
-    const tan = unit(combo([sub(ctrl, a), 2 * m], [sub(b, ctrl), 2 * t]));
-    const side = unit(cross(tan, [0, 0, 1])), up = cross(side, tan);
-    const ang = range(0, TAU);
-    const nrm = combo([side, Math.cos(ang)], [up, Math.sin(ang)]);
-    const pos = add(p, mul(nrm, radius));
-    const when = appearAt + t * growFor; // grows from a toward b
-    emit(layers.dots, pos, pos, lit([0.22, 0.46, 0.16], nrm), [when, when, 0.01]);
+    const t = random();
+    const perp = unit(cross(along(t), unit(jitter(1))));
+    const outer = rad * (1 - 0.75 * t) * (0.85 + 0.3 * Math.sin(t * 40)); // clumpy
+    const k = 0.35 + 0.65 * Math.sqrt(random());
+    const p = add(at(t), mul(perp, outer * k));
+    const col = blend([0.42, 0.12, 0.25], [0.78, 0.4, 0.55], k * 0.8 + random() * 0.2);
+    dotAt(p, blend(base, p, 0.12), lit(col, perp, p), timing(t), 0.4 + t * 1.2);
+  }
+  for (let i = 0; i < count * 0.3; i++) { // the fluff
+    const t = random();
+    const perp = unit(cross(along(t), unit(jitter(1))));
+    const root = add(at(t), mul(perp, rad * (1 - 0.75 * t)));
+    const vec = mul(unit(add(perp, jitter(0.5))), range(0.012, 0.03));
+    const timingT = timing(t), shut = blend(base, root, 0.12), flex = 0.4 + t * 1.2;
+    emit(layers.hairs, root, shut, [0.8, 0.4, 0.55], timingT, flex, vec, 0);
+    emit(layers.hairs, root, shut, [0.95, 0.75, 0.82], timingT, flex, vec, 1);
+  }
+  for (let b = 0; b < branches; b++) {
+    const t0 = range(0.2, 0.55), a = along(t0);
+    const side = unit(cross(a, [0, 0, 1]));
+    plume(at(t0), unit(add(a, mul(side, b % 2 ? 0.45 : -0.45))), len * 0.4, droop * 0.3, when + 0.2, (count * 0.25) | 0, 0);
   }
 }
 
-function hollyLeaf(base, dir, facing, L, appearAt) {
-  const D = unit(dir), S = unit(cross(facing, D)), N = cross(D, S);
-  const W = 0.24 * L;
-  const outline = u => Math.pow(Math.sin(Math.PI * Math.pow(u, 0.85)), 0.7);
-  const at = (u, v) => {
-    const spike = Math.pow(1 - Math.abs(Math.sin(Math.PI * 4 * u)), 5); // spines at u = 0.25, 0.5, 0.75
-    const hw = W * outline(u) * (0.72 + 0.38 * spike);
-    const off = 0.3 * W * Math.abs(v) // folded along the midrib
-      + 0.22 * W * Math.sin(Math.PI * 4 * u) * v * Math.abs(v) // wavy edge
-      + 0.12 * L * u * (1 - u); // gentle arch
-    return combo([base, 1], [D, u * L], [S, v * hw], [N, off]);
-  };
-  const timing = u => [appearAt + u * 0.5, appearAt + u * 0.5, 0.7];
-  const furled = p => blend(base, p, 0.08);
+// ---------- dark calla lilies ----------
 
-  for (let i = 0; i < 2600; i++) {
+function calla(base, axis, len, when) {
+  const f = frameAround(base, axis);
+  const at = (u, psi, o = 1) => {
+    const lip = Math.pow(Math.cos(psi / 2), 6); // 1 at the front lip, 0 at the back seam
+    const r = len * (0.05 + 0.2 * Math.pow(u, 1.5) + 0.14 * smooth(0.7, 1, u) * lip) * (0.4 + 0.6 * o);
+    const h = len * (u + 0.3 * u * u * lip) * (0.7 + 0.3 * o);
+    return combo([f.c, 1], [f.z, h], [f.x, Math.cos(psi) * r], [f.y, Math.sin(psi) * r]);
+  };
+  const timing = [when, when + 0.4, 1.4];
+  for (let i = 0; i < 2400; i++) {
+    const u = random(), psi = range(-2.9, 2.9);
+    const p = at(u, psi);
+    const col = blend([0.16, 0.01, 0.05], [0.34, 0.02, 0.1], smooth(0, 0.6, u));
+    dotAt(p, at(u, psi, 0), lit(col, surfaceNormal(at, u, psi, p), p, 0.5), timing, 0.15);
+  }
+  for (let i = 0; i < 150; i++) { // spadix
+    const t = random() * 0.55, a = range(0, TAU);
+    const p = combo([f.c, 1], [f.z, t * len], [f.x, Math.cos(a) * 0.012], [f.y, Math.sin(a) * 0.012]);
+    dotAt(p, f.c, lit([0.8, 0.62, 0.3], combo([f.x, Math.cos(a)], [f.y, Math.sin(a)]), p), timing, 0.15);
+  }
+}
+
+// ---------- foliage ----------
+
+function leaf(base, dir, facing, L, widthRatio, colA, colB, gloss, count, when) {
+  const D = unit(dir), S = unit(cross(facing, D)), N = cross(D, S);
+  const W = widthRatio * L;
+  const outline = u => Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.8);
+  const at = (u, v) => combo([base, 1], [D, u * L], [S, v * W * outline(u) * 0.5],
+    [N, 0.18 * W * Math.abs(v) + 0.1 * L * u * (1 - u) - 0.08 * L * u * u]);
+  for (let i = 0; i < count; i++) {
     let u;
     do { u = random(); } while (random() > outline(u));
     const v = range(-1, 1);
     const p = at(u, v);
-    const du = u < 0.98 ? 0.01 : -0.01, dv = v < 0.98 ? 0.01 : -0.01;
-    const nrm = unit(cross(sub(at(u + du, v), p), sub(at(u, v + dv), p)));
-    let col = blend([0.03, 0.16, 0.05], [0.1, 0.33, 0.09], random() * 0.6 + 0.3 * u);
-    if (Math.abs(v) < 0.05) col = blend(col, [0.55, 0.62, 0.25], 0.6);
-    emit(layers.dots, p, furled(p), lit(col, nrm, 0.55), timing(u));
-    if (i % 12 === 0) anchors.push(p);
-  }
-
-  const spine = [0.5, 0.62, 0.28], spineTip = [0.85, 0.9, 0.6];
-  for (const u of [0.25, 0.5, 0.75]) for (const side of [-1, 1]) for (let k = 0; k < 10; k++) {
-    const p = at(u, side);
-    const d = unit(combo([S, side], [D, 0.35], [N, 0.25], [jitter(0.3), 1]));
-    emitHair(p, furled(p), mul(d, L * range(0.04, 0.09)), spine, spineTip, timing(u));
-  }
-  for (let k = 0; k < 12; k++) {
-    const p = at(1, 0);
-    emitHair(p, furled(p), mul(unit(add(D, jitter(0.3))), L * range(0.04, 0.09)), spine, spineTip, timing(1));
-  }
-  for (let k = 0; k < 140; k++) {
-    const u = range(0.05, 0.98), side = random() < 0.5 ? -1 : 1;
-    const p = at(u, side);
-    const d = unit(add(mul(S, side), jitter(0.5)));
-    emitHair(p, furled(p), mul(d, L * range(0.015, 0.04)), [0.35, 0.5, 0.25], [0.7, 0.8, 0.55], timing(u));
+    let col = blend(colA, colB, random() * 0.6 + 0.4 * u);
+    if (Math.abs(v) < 0.06) col = blend(col, [0.6, 0.66, 0.4], 0.35); // midrib
+    dotAt(p, blend(base, p, 0.1), lit(col, surfaceNormal(at, u, v, p), p, gloss), [when, when + u * 0.4, 0.8], 0.25 * u);
   }
 }
 
-function berry(c, r, appearAt) {
-  const timing = [appearAt, appearAt, 0.6];
-  const cap = unit([0.2, 0.3, 0.93]);
-  for (let i = 0; i < 280; i++) {
-    const z = range(-1, 1), a = range(0, TAU), s = Math.sqrt(1 - z * z);
-    const n = [s * Math.cos(a), s * Math.sin(a), z];
-    const col = dot(n, cap) > 0.93 ? [0.12, 0.04, 0.03] : [0.8, 0.03, 0.06];
-    emit(layers.dots, add(c, mul(n, r)), add(c, mul(n, r * 0.05)), lit(col, n, 0.9), timing);
+// silver-dollar eucalyptus: round leaves in opposite pairs along a stem
+function eucalyptus(base, dir, facing, len, when) {
+  const D = unit(dir), S = unit(cross(facing, D)), N = cross(D, S);
+  for (let i = 0; i < 160; i++) {
+    const t = random(), p = add(base, mul(D, t * len));
+    dotAt(p, blend(base, p, 0.1), lit([0.35, 0.18, 0.15], N, p), [when, when + 0.2, 0.8], 0.3 * t);
+  }
+  for (let j = 0; j < 4; j++) {
+    const t = 0.25 + j * 0.24, node = add(base, mul(D, t * len));
+    const r = 0.062 * (1 - 0.3 * t);
+    for (const side of [-1, 1]) {
+      const lx = unit(combo([S, side], [D, 0.25], [N, 0.15]));
+      const centre = add(node, mul(lx, r * 0.95));
+      const ln = unit(combo([N, 1], [lx, -0.25]));
+      const ly = unit(cross(ln, lx));
+      for (let k = 0; k < 210; k++) {
+        const rho = r * Math.sqrt(random()), th = range(0, TAU);
+        const p = combo([centre, 1], [lx, rho * Math.cos(th)], [ly, rho * Math.sin(th)], [ln, (0.3 * rho * rho) / r]);
+        const col = blend([0.26, 0.38, 0.36], [0.44, 0.55, 0.52], random() * 0.6 + 0.4 * (rho / r));
+        dotAt(p, blend(base, p, 0.1), lit(col, ln, p, 0.03), [when, when + 0.2 + t * 0.4, 0.9], 0.3 + 0.5 * t);
+      }
+    }
+  }
+}
+
+// dark greenery deep inside the dome, so gaps read as shadow rather than holes
+function filler(count) {
+  for (let i = 0; i < count; i++) {
+    const polar = Math.acos(1 - random()), dir = domeDir(polar, range(0, TAU));
+    const p = onDome(dir, DOME_R - 0.16 + random() * 0.08);
+    const col = random() < 0.5 ? [0.1, 0.2, 0.07] : [0.22, 0.03, 0.06];
+    const when = 0.1 + (polar / (Math.PI / 2)) * 1.4; // grows outward with the flowers
+    dotAt(p, p, lit(col, dir, p), [when, when, 0.01], 0);
   }
 }
 
@@ -277,81 +424,76 @@ function message(lines, family, appearAt) {
       const shut = [s * Math.cos(a) * rr, s * Math.sin(a) * rr, z * rr];
       const col = mul(blend([1, 0.74, 0.32], [1, 0.95, 0.82], random()), range(0.75, 1.1)).map(c => Math.min(1, c));
       const start = appearAt + range(0, 0.6);
-      emit(layers.dots, open, shut, col, [start, start + range(0.1, 0.5), 2.2]);
+      dotAt(open, shut, col, [start, start + range(0.1, 0.5), 2.2], 0);
     }
-  }
-}
-
-// faint horizontal threads between surface points at the same height
-function threads(count, appearAt) {
-  const bins = new Map(), bin = 0.025;
-  for (const p of anchors) {
-    const k = Math.round(p[1] / bin);
-    if (!bins.has(k)) bins.set(k, []);
-    bins.get(k).push(p);
-  }
-  let made = 0;
-  for (let tries = 0; made < count && tries < count * 40; tries++) {
-    const a = anchors[(random() * anchors.length) | 0];
-    const row = bins.get(Math.round(a[1] / bin));
-    const b = row[(random() * row.length) | 0];
-    const dx = Math.abs(a[0] - b[0]);
-    if (dx < 0.25 || dx > 1.1) continue;
-    const z = Math.min(a[2], b[2]) - range(0.25, 0.6);
-    const g = range(0.3, 0.85), col = [g, g * 0.92, g * 0.82];
-    const when = appearAt + range(0, 1.5);
-    const t = [when, when, 0.01];
-    emit(layers.threads, [a[0], a[1], z], [a[0], a[1], z], col, t);
-    emit(layers.threads, [b[0], b[1], z], [b[0], b[1], z], col, t);
-    made++;
   }
 }
 
 // ---------- the bouquet ----------
 
 function buildScene(family) {
-  const root = [0, -0.55, 0.05]; // where the stems are gathered
-  const flowers = [
-    { c: [-0.45, 0.72, 0.12], axis: [-0.35, 0.22, 0.91], L: 0.5 },
-    { c: [0.42, 0.92, 0.05], axis: [0.32, 0.3, 0.9], L: 0.5 },
-    { c: [0.05, 0.2, 0.32], axis: [0.04, 0.12, 1], L: 0.54 },
-    { c: [-0.68, 1.36, -0.12], axis: [-0.2, 0.45, 0.87], L: 0.2, small: true },
-    { c: [-0.4, 1.52, -0.18], axis: [0.05, 0.5, 0.86], L: 0.19, small: true },
-    { c: [-0.95, 1.12, -0.08], axis: [-0.45, 0.3, 0.84], L: 0.18, small: true },
-    { c: [0.9, 1.42, -0.15], axis: [0.35, 0.45, 0.82], L: 0.19, small: true },
+  const maxPolar = 80 * DEG;
+  const whenAt = polar => 0.15 + (polar / maxPolar) * 1.4 + range(0, 0.25); // centre first
+
+  filler(12000);
+
+  // flowers on an even spiral over the dome, kinds shuffled
+  const kinds = [
+    ...Array(13).fill('rose'), ...Array(8).fill('dahlia'), ...Array(8).fill('mum'),
+    ...Array(7).fill('berries'), ...Array(7).fill('plume'), 'calla', 'calla',
   ];
-
-  flowers.forEach((fl, i) => {
-    const ax = unit(fl.axis);
-    const end = sub(fl.c, mul(ax, 0.05 * fl.L));
-    const ctrl = [end[0] * 0.35, (root[1] + end[1]) / 2, (root[2] + end[2]) / 2 - 0.1];
-    const grow = range(0.9, 1.2);
-    stem(root, ctrl, end, fl.small ? 0.009 : 0.016, fl.small ? 1200 : 2200, 0.1, grow);
-    narcissus(fl.c, ax, fl.L, !!fl.small, 0.1 + grow + i * 0.12);
-  });
-
-  for (let k = 0; k < 7; k++) { // cut ends below the gathering point
-    const end = [range(-0.12, 0.12), root[1] - range(0.22, 0.32), range(-0.05, 0.1)];
-    stem(root, blend(root, end, 0.5), end, 0.012, 300, 0.1, 0.3);
+  for (let i = kinds.length - 1; i > 0; i--) {
+    const j = (random() * (i + 1)) | 0;
+    [kinds[i], kinds[j]] = [kinds[j], kinds[i]];
   }
-
-  [[155, 0.48], [200, 0.44], [25, 0.46], [-15, 0.42], [120, 0.38], [62, 0.36]].forEach(([deg, L], i) => {
-    const a = (deg * Math.PI) / 180;
-    hollyLeaf(add(root, [0, 0.05, 0.12]), [Math.cos(a), Math.sin(a), 0.25], [0, 0.25, 1], L, 0.3 + i * 0.08);
-  });
-
-  [[-0.1, -0.47, 0.3], [0.14, -0.5, 0.28], [0.02, -0.38, 0.34]].forEach((cl, i) => {
-    for (let k = 0; k < 4; k++) {
-      berry(add(cl, [range(-0.05, 0.05), range(-0.05, 0.05), range(0, 0.04)]), range(0.032, 0.042), 1.4 + i * 0.15 + k * 0.05);
+  kinds.forEach((kind, i) => {
+    const polar = Math.acos(1 - ((i + 0.5) / kinds.length) * (1 - Math.cos(maxPolar)));
+    const dir = domeDir(polar, i * GOLDEN + range(-0.15, 0.15));
+    const facing = unit(add(add(dir, [0, 0, 0.45]), jitter(0.12))); // edge flowers turn partly toward the viewer
+    const when = whenAt(polar);
+    if (kind === 'rose') rose(onDome(dir, DOME_R - 0.03), facing, range(0.22, 0.27), when, 9000);
+    else if (kind === 'dahlia') dahlia(onDome(dir, DOME_R - 0.12), facing, range(0.18, 0.22), when);
+    else if (kind === 'mum') mum(onDome(dir, DOME_R - 0.06), facing, range(0.21, 0.25), when);
+    else if (kind === 'berries') berries(onDome(dir, DOME_R), facing, when);
+    else if (kind === 'calla') calla(onDome(dir, DOME_R - 0.1), unit(add(dir, jitter(0.3))), 0.32, when);
+    else {
+      const low = dir[1] < -0.6; // keep plumes at the bottom clear of the message
+      plume(onDome(dir, DOME_R - 0.12), unit(add(dir, jitter(0.4))), low ? 0.28 : range(0.35, 0.55),
+        polar > 55 * DEG && !low ? range(0.15, 0.35) : range(0, 0.08), when, 2200, 3);
     }
   });
 
-  message([
-    { text: 'Happy Birthday', size: 0.42, y: -1.1, dots: 9000 },
-    { text: 'Divija', size: 0.55, y: -1.52, dots: 10000 },
-  ], family, 3.6);
+  const tangentOf = dir => unit(cross(dir, unit(jitter(1))));
+  for (let i = 0; i < 34; i++) { // glossy green leaves tucked between the flowers
+    const polar = Math.acos(1 - random() * (1 - Math.cos(88 * DEG)));
+    const dir = domeDir(polar, range(0, TAU));
+    leaf(onDome(dir, DOME_R - 0.07), add(mul(dir, 0.6), tangentOf(dir)), dir, range(0.24, 0.36), 0.42,
+      [0.14, 0.32, 0.11], [0.3, 0.5, 0.2], 0.5, 700, whenAt(polar));
+  }
+  for (let made = 0; made < 12;) { // a collar of leaves around the rim, none at the bottom
+    const polar = range(78, 95) * DEG, dir = domeDir(polar, range(0, TAU));
+    if (dir[1] < -0.8) continue;
+    made++;
+    leaf(onDome(dir, DOME_R * 0.95), add(dir, add(mul(tangentOf(dir), 0.4), [0, -0.1, 0])), DOME.z,
+      range(0.3, 0.4), 0.4, [0.12, 0.3, 0.1], [0.28, 0.48, 0.18], 0.5, 700, whenAt(Math.min(polar, maxPolar)));
+  }
+  for (let i = 0; i < 10; i++) { // dark purple basil leaves
+    const polar = Math.acos(1 - random() * (1 - Math.cos(85 * DEG)));
+    const dir = domeDir(polar, range(0, TAU));
+    leaf(onDome(dir, DOME_R - 0.04), add(mul(dir, 0.7), tangentOf(dir)), dir, range(0.18, 0.26), 0.5,
+      [0.2, 0.04, 0.12], [0.42, 0.12, 0.26], 0.4, 700, whenAt(polar));
+  }
+  for (let made = 0; made < 7;) { // eucalyptus sprigs, mostly toward the edges
+    const polar = range(25, 90) * DEG, dir = domeDir(polar, range(0, TAU));
+    if (dir[1] < -0.8) continue;
+    made++;
+    eucalyptus(onDome(dir, DOME_R - 0.1), add(mul(dir, 0.8), tangentOf(dir)), unit(add(dir, [0, 0, 1.2])), range(0.45, 0.55), whenAt(Math.min(polar, maxPolar)));
+  }
 
-  threads(2800, 5.0);
+  message([
+    { text: 'Happy Birthday', size: 0.32, y: -1.17, dots: 7000 },
+    { text: 'Divija', size: 0.42, y: -1.5, dots: 8000 },
+  ], family, 4.0);
 }
 
 // ---------- WebGL ----------
@@ -359,7 +501,7 @@ function buildScene(family) {
 const VERT = `
 attribute vec3 aOpen, aShut, aColor, aHair;
 attribute vec4 aTime;   // appear, open start, open duration, seed
-attribute float aTip;
+attribute vec2 aKind;   // hair-tip flag, sway amount
 uniform mat3 uTurn;
 uniform float uClock, uLife, uFocal, uAspect, uDot, uAlpha;
 varying vec4 vColor;
@@ -375,27 +517,29 @@ void main() {
   float bloom = smoothstep(aTime.y, aTime.y + aTime.z, uClock);
   float seed = aTime.w;
   vec3 p = mix(aShut, aOpen, bloom);
-  p += aTip * aHair * bloom * (0.85 + 0.3 * sin(uLife * 1.3 + seed * 37.0));
+  p += aKind.x * aHair * bloom;
 
-  // sway from the gathering point: the higher, the more it moves
-  float h = max(p.y + 0.55, 0.0);
-  float sway = 0.03 * h * sin(uLife * 0.6 + p.y * 0.9);
-  p.x += sway;
-  p.z += 0.4 * sway * cos(uLife * 0.45);
-  // slow breathing plus a fine shimmer
-  p += 0.01 * vec3(sin(uLife * 0.8 + p.y * 3.1 + seed), sin(uLife * 1.05 + p.x * 2.7), sin(uLife * 0.7 + (p.x + p.y) * 2.3));
-  p += 0.0028 * vec3(sin(uLife * 3.3 + seed * 91.0), cos(uLife * 2.6 + seed * 57.0), 0.0);
+  // plumes and leaf tips move in a light breeze; the whole bouquet breathes
+  p += aKind.y * 0.03 * vec3(sin(uLife * 0.9 + p.y * 2.1 + seed * 0.5), 0.5 * sin(uLife * 0.7 + p.x * 1.7), sin(uLife * 0.8 + p.x * 1.3 + p.y));
+  p += 0.004 * vec3(sin(uLife * 0.6 + p.y * 2.0), sin(uLife * 0.5 + p.x * 2.0), 0.0);
 
   vec3 q = uTurn * p;
   float w = 6.0 - q.z;
-  gl_Position = vec4(q.x * uFocal / uAspect, (q.y + 0.04) * uFocal, -q.z * 0.25 * w, w);
+  gl_Position = vec4(q.x * uFocal / uAspect, (q.y + 0.12) * uFocal, -q.z * 0.25 * w, w);
   gl_PointSize = uDot * 6.0 / w;
-  vColor = vec4(aColor, uAlpha * shown * (1.0 - 0.45 * aTip));
+  vColor = vec4(aColor, uAlpha * shown * (1.0 - 0.45 * aKind.x));
 }`;
 
 const FRAG = `precision mediump float;
+uniform float uRound;
 varying vec4 vColor;
-void main() { gl_FragColor = vColor; }`;
+void main() {
+  if (uRound > 0.5) {
+    vec2 d = gl_PointCoord - 0.5;
+    if (dot(d, d) > 0.25) discard;
+  }
+  gl_FragColor = vColor;
+}`;
 
 function compile(type, source) {
   const s = gl.createShader(type);
@@ -407,6 +551,8 @@ function compile(type, source) {
 
 function start(family) {
   buildScene(family);
+  hint.textContent = 'Tap anywhere to watch them bloom again';
+  hint.classList.remove('show');
 
   const prog = gl.createProgram();
   gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
@@ -415,18 +561,21 @@ function start(family) {
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
 
-  const ATTRS = [['aOpen', 3], ['aShut', 3], ['aColor', 3], ['aHair', 3], ['aTime', 4], ['aTip', 1]];
+  const ATTRS = [['aOpen', 3], ['aShut', 3], ['aColor', 3], ['aHair', 3], ['aTime', 4], ['aKind', 2]];
   const loc = Object.fromEntries(ATTRS.map(([n]) => [n, gl.getAttribLocation(prog, n)]));
   const uni = {};
-  for (const n of ['uTurn', 'uClock', 'uLife', 'uFocal', 'uAspect', 'uDot', 'uAlpha']) uni[n] = gl.getUniformLocation(prog, n);
+  for (const n of ['uTurn', 'uClock', 'uLife', 'uFocal', 'uAspect', 'uDot', 'uAlpha', 'uRound']) {
+    uni[n] = gl.getUniformLocation(prog, n);
+  }
 
-  const upload = data => {
+  const upload = layer => {
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
-    return { buf, count: data.length / FLOATS };
+    gl.bufferData(gl.ARRAY_BUFFER, layer.data.subarray(0, layer.size), gl.STATIC_DRAW);
+    return { buf, count: layer.size / FLOATS };
   };
-  const buffers = { dots: upload(layers.dots), hairs: upload(layers.hairs), threads: upload(layers.threads) };
+  const buffers = { dots: upload(layers.dots), hairs: upload(layers.hairs) };
+  layers.dots = layers.hairs = null; // the GPU has them now
 
   const use = b => {
     gl.bindBuffer(gl.ARRAY_BUFFER, b.buf);
@@ -445,14 +594,14 @@ function start(family) {
     canvas.height = Math.round(innerHeight * dpr);
     gl.viewport(0, 0, canvas.width, canvas.height);
     aspect = canvas.width / canvas.height;
-    focal = Math.min(6 / 2.05, (6 * aspect) / 1.32); // fit about ±1.32 wide, ±2.05 tall
+    focal = Math.min(6 / 1.65, (6 * aspect) / 1.4); // fit about ±1.4 wide, ±1.65 tall
     const unitPx = (focal / 6) * (canvas.height / 2);
-    dotSize = Math.min(7, Math.max(1.5, unitPx / 115));
+    dotSize = Math.min(8, Math.max(2, unitPx / 85));
   }
   window.addEventListener('resize', resize);
   resize();
 
-  // ?at=8 jumps the bloom ahead, which is handy for screenshots
+  // ?at=9 jumps the bloom ahead, which is handy for screenshots
   const skip = Number(new URLSearchParams(location.search).get('at')) || 0;
   const born = performance.now();
   let bloomStart = born - skip * 1000;
@@ -474,8 +623,8 @@ function start(family) {
     const clock = (now - bloomStart) / 1000, life = (now - born) / 1000;
     tilt.x += (tilt.tx - tilt.x) * 0.05;
     tilt.y += (tilt.ty - tilt.y) * 0.05;
-    const yaw = 0.12 * Math.sin(life * 0.2) + tilt.x * 0.35;
-    const pitch = 0.05 * Math.sin(life * 0.15 + 1) + tilt.y * 0.15;
+    const yaw = 0.1 * Math.sin(life * 0.2) + tilt.x * 0.3;
+    const pitch = 0.04 * Math.sin(life * 0.15 + 1) + tilt.y * 0.12;
     const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
     // pitch * yaw, column-major
     const turn = [cy, sp * sy, -cp * sy, 0, cp, sp, sy, -sp * cy, cp * cy];
@@ -495,20 +644,19 @@ function start(family) {
 
     gl.disable(gl.BLEND);
     gl.uniform1f(uni.uAlpha, 1);
+    gl.uniform1f(uni.uRound, 1);
     use(buffers.dots);
     gl.drawArrays(gl.POINTS, 0, buffers.dots.count);
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    gl.uniform1f(uni.uAlpha, 0.16);
-    use(buffers.threads);
-    gl.drawArrays(gl.LINES, 0, buffers.threads.count);
-    gl.uniform1f(uni.uAlpha, 0.75);
+    gl.uniform1f(uni.uAlpha, 0.6);
+    gl.uniform1f(uni.uRound, 0);
     use(buffers.hairs);
     gl.drawArrays(gl.LINES, 0, buffers.hairs.count);
 
-    hint.classList.toggle('show', clock > 7 && clock < 13);
+    hint.classList.toggle('show', clock > 7.5 && clock < 13.5);
     requestAnimationFrame(draw);
   }
   requestAnimationFrame(draw);
@@ -520,8 +668,13 @@ if (!gl) {
 } else {
   // wait (briefly) for the script font so the message is drawn with it
   const family = '"Dancing Script", Georgia, serif';
+  hint.textContent = 'Picking flowers for Divija…';
+  hint.classList.add('show');
   Promise.race([
     document.fonts.load(`700 160px ${family}`),
     new Promise(resolve => setTimeout(resolve, 2500)),
-  ]).catch(() => {}).finally(() => start(family));
+  ]).catch(() => {}).finally(() => {
+    // let the loading line paint before the (heavy) build starts
+    requestAnimationFrame(() => setTimeout(() => start(family), 0));
+  });
 }

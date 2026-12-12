@@ -2,7 +2,7 @@
 
 **Live:** https://akshatkumbhat.github.io/flower-flow/
 
-A birthday bouquet of narcissus and holly (the two December birth flowers) drawn with about 150,000 glowing dots in 3D. When the page opens, the stems grow, the buds open petal by petal, and "Happy Birthday Divija" flies together out of scattered gold dots.
+A birthday bouquet in deep reds, drawn with about 350,000 dots in 3D. It has red roses, ball dahlias, burgundy chrysanthemums, hypericum berries, dark calla lilies and pink amaranthus plumes, with eucalyptus and glossy leaves, all packed into a round dome. When the page opens it blooms from the centre outward, and then "Happy Birthday Divija" flies together out of scattered gold dots.
 
 ## Controls
 
@@ -13,12 +13,15 @@ A birthday bouquet of narcissus and holly (the two December birth flowers) drawn
 
 ## How it works
 
-- **Every surface is a cloud of dots.** Each narcissus petal, golden cup, holly leaf, berry and stem is a 3D shape described by a formula, and thousands of points are scattered across it. Each dot's colour already includes its lighting, so the shading and the glossy holly come from the colours alone.
-- **Every dot has two positions:** where it sits in the closed bud and where it sits in the open flower. The GPU slides it between the two, with a start time for each petal, leaf and letter.
-- **The fuzzy edges are short lines** that grow out of petal edges and holly spines as they open.
-- **The faint streaks** are lines joining points at the same height behind the flowers.
+- **Every flower is a cloud of dots on a 3D surface:**
+  - Roses are about 26 petals in a golden-angle spiral. The inner petals stand up and wrap the centre, and the outer ones open and roll back at the edge.
+  - Dahlias are spirals of small cupped tubes.
+  - Chrysanthemums are narrow petals whose tips curl back toward the centre.
+  - Berries are glossy ovals.
+  - The plumes are fluffy branching spikes with fine hairs.
+- **Lighting is baked into each dot's colour,** including a soft key light, gloss on the leaves and berries, and shadow that deepens the further a dot sits inside the dome. That shadow is what makes the gaps between flowers look like a real bouquet.
+- **Every dot has two positions,** one in the closed bud and one in the open flower. The GPU slides it between the two on a timer, so the bouquet opens from the middle outward.
 - **The message** is drawn once onto a hidden canvas in the Dancing Script font. Dots are scattered over its letters and fly in from a wide cloud.
-- **The motion** is all done in the vertex shader. The bouquet sways from where the stems are gathered (more at the top), with a slow breathing movement and a fine shimmer.
 
 Plain HTML, CSS, JavaScript and WebGL. The only thing loaded from outside is the font, from Google Fonts.
 
