@@ -80,15 +80,14 @@ function lit(col, normal, p, gloss = 0) {
 }
 
 // ---------- vertex store ----------
-// Each vertex: open xyz, bud xyz, colour rgb, hair vector xyz,
-// timing (appear, open start, open duration, seed), hair-tip flag, sway amount.
+// Each vertex: open xyz, bud xyz, colour rgb,
+// timing (appear, open start, open duration, seed), sway amount.
 
-const FLOATS = 18;
-const NONE = [0, 0, 0];
+const FLOATS = 14;
 const makeLayer = () => ({ data: new Float32Array(FLOATS * 65536), size: 0 });
-const layers = { dots: makeLayer(), hairs: makeLayer() };
+const layers = { dots: makeLayer() };
 
-function emit(layer, open, shut, col, timing, flex = 0, hair = NONE, tip = 0) {
+function emit(layer, open, shut, col, timing, flex = 0) {
   if (layer.size + FLOATS > layer.data.length) {
     const bigger = new Float32Array(layer.data.length * 2);
     bigger.set(layer.data);
@@ -99,9 +98,8 @@ function emit(layer, open, shut, col, timing, flex = 0, hair = NONE, tip = 0) {
   d[i++] = open[0]; d[i++] = open[1]; d[i++] = open[2];
   d[i++] = shut[0]; d[i++] = shut[1]; d[i++] = shut[2];
   d[i++] = col[0]; d[i++] = col[1]; d[i++] = col[2];
-  d[i++] = hair[0]; d[i++] = hair[1]; d[i++] = hair[2];
   d[i++] = timing[0]; d[i++] = timing[1]; d[i++] = timing[2]; d[i++] = random();
-  d[i++] = tip; d[i++] = flex;
+  d[i++] = flex;
   layer.size = i;
 }
 const dotAt = (open, shut, col, timing, flex) => emit(layers.dots, open, shut, col, timing, flex);
@@ -480,11 +478,11 @@ function buildScene(family) {
 // ---------- WebGL ----------
 
 const VERT = `
-attribute vec3 aOpen, aShut, aColor, aHair;
+attribute vec3 aOpen, aShut, aColor;
 attribute vec4 aTime;   // appear, open start, open duration, seed
-attribute vec2 aKind;   // hair-tip flag, sway amount
+attribute float aSway;  // how much it moves in the breeze
 uniform mat3 uTurn;
-uniform float uClock, uLife, uFocal, uAspect, uDot, uAlpha;
+uniform float uClock, uLife, uFocal, uAspect, uDot;
 varying vec4 vColor;
 
 void main() {
@@ -498,27 +496,23 @@ void main() {
   float bloom = smoothstep(aTime.y, aTime.y + aTime.z, uClock);
   float seed = aTime.w;
   vec3 p = mix(aShut, aOpen, bloom);
-  p += aKind.x * aHair * bloom;
 
   // buds and leaf tips move in a light breeze; the whole bouquet breathes
-  p += aKind.y * 0.03 * vec3(sin(uLife * 0.9 + p.y * 2.1 + seed * 0.5), 0.5 * sin(uLife * 0.7 + p.x * 1.7), sin(uLife * 0.8 + p.x * 1.3 + p.y));
+  p += aSway * 0.03 * vec3(sin(uLife * 0.9 + p.y * 2.1 + seed * 0.5), 0.5 * sin(uLife * 0.7 + p.x * 1.7), sin(uLife * 0.8 + p.x * 1.3 + p.y));
   p += 0.004 * vec3(sin(uLife * 0.6 + p.y * 2.0), sin(uLife * 0.5 + p.x * 2.0), 0.0);
 
   vec3 q = uTurn * p;
   float w = 6.0 - q.z;
   gl_Position = vec4(q.x * uFocal / uAspect, (q.y + 0.12) * uFocal, -q.z * 0.25 * w, w);
   gl_PointSize = uDot * 6.0 / w;
-  vColor = vec4(aColor, uAlpha * shown * (1.0 - 0.45 * aKind.x));
+  vColor = vec4(aColor, shown);
 }`;
 
 const FRAG = `precision mediump float;
-uniform float uRound;
 varying vec4 vColor;
 void main() {
-  if (uRound > 0.5) {
-    vec2 d = gl_PointCoord - 0.5;
-    if (dot(d, d) > 0.25) discard;
-  }
+  vec2 d = gl_PointCoord - 0.5;
+  if (dot(d, d) > 0.25) discard; // round dots
   gl_FragColor = vColor;
 }`;
 
@@ -542,10 +536,10 @@ function start(family) {
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
   gl.useProgram(prog);
 
-  const ATTRS = [['aOpen', 3], ['aShut', 3], ['aColor', 3], ['aHair', 3], ['aTime', 4], ['aKind', 2]];
+  const ATTRS = [['aOpen', 3], ['aShut', 3], ['aColor', 3], ['aTime', 4], ['aSway', 1]];
   const loc = Object.fromEntries(ATTRS.map(([n]) => [n, gl.getAttribLocation(prog, n)]));
   const uni = {};
-  for (const n of ['uTurn', 'uClock', 'uLife', 'uFocal', 'uAspect', 'uDot', 'uAlpha', 'uRound']) {
+  for (const n of ['uTurn', 'uClock', 'uLife', 'uFocal', 'uAspect', 'uDot']) {
     uni[n] = gl.getUniformLocation(prog, n);
   }
 
@@ -555,8 +549,8 @@ function start(family) {
     gl.bufferData(gl.ARRAY_BUFFER, layer.data.subarray(0, layer.size), gl.STATIC_DRAW);
     return { buf, count: layer.size / FLOATS };
   };
-  const buffers = { dots: upload(layers.dots), hairs: upload(layers.hairs) };
-  layers.dots = layers.hairs = null; // the GPU has them now
+  const buffers = { dots: upload(layers.dots) };
+  layers.dots = null; // the GPU has them now
 
   const use = b => {
     gl.bindBuffer(gl.ARRAY_BUFFER, b.buf);
@@ -610,7 +604,6 @@ function start(family) {
     // pitch * yaw, column-major
     const turn = [cy, sp * sy, -cp * sy, 0, cp, sp, sy, -sp * cy, cp * cy];
 
-    gl.depthMask(true);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
@@ -623,19 +616,8 @@ function start(family) {
     gl.uniform1f(uni.uAspect, aspect);
     gl.uniform1f(uni.uDot, dotSize);
 
-    gl.disable(gl.BLEND);
-    gl.uniform1f(uni.uAlpha, 1);
-    gl.uniform1f(uni.uRound, 1);
     use(buffers.dots);
     gl.drawArrays(gl.POINTS, 0, buffers.dots.count);
-
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    gl.depthMask(false);
-    gl.uniform1f(uni.uAlpha, 0.6);
-    gl.uniform1f(uni.uRound, 0);
-    use(buffers.hairs);
-    gl.drawArrays(gl.LINES, 0, buffers.hairs.count);
 
     hint.classList.toggle('show', clock > 7.5 && clock < 13.5);
     requestAnimationFrame(draw);
