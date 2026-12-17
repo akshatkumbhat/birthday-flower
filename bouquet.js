@@ -491,8 +491,8 @@ function buildScene(family) {
   }
 
   message([
-    { text: 'Happy Birthday', size: 0.32, y: -1.17, dots: 7000 },
-    { text: 'Divija', size: 0.42, y: -1.5, dots: 8000 },
+    { text: 'Happy Birthday', size: 0.32, y: -1.09, dots: 7000 },
+    { text: 'Divija', size: 0.42, y: -1.42, dots: 8000 },
   ], family, 4.0);
 }
 
